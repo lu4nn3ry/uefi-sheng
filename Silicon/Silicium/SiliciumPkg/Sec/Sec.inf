@@ -52,7 +52,6 @@
 
 [Guids]
   gArmMpCoreInfoGuid
-  gSiliciumEntryArgHobGuid
 
 [Pcd]
   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString

@@ -18,40 +18,23 @@
 
 #include "Sec.h"
 
-// First argument (x0) of the previous stage, saved by ModuleEntryPoint.S
-extern UINT64  gSecEntryArg0;
-
-// The library constructors ProcessLibraryConstructorList () runs for this module, in its generated order, called one by one so the screen
-// shows which one a stall is in (an entry here that the generated list lacks fails to link, which is the check).
-// Helper.S: clean and invalidate every data cache level by set/way (see there).
-extern VOID SecCleanInvalidateDataCacheAll (VOID);
-
-extern RETURN_STATUS EFIAPI BaseDebugLibSerialPortConstructor (VOID);
-extern RETURN_STATUS EFIAPI ExtractGuidedSectionLibConstructor (VOID);
-extern RETURN_STATUS EFIAPI ArmMmuBaseLibConstructor (VOID);
-extern RETURN_STATUS EFIAPI LzmaDecompressLibConstructor (VOID);
-
-// Walks the HOB list with a bound, so a zero-length or runaway entry is reported instead of looping forever in the constructors and in
-// the FV decompression that follow (both search the list).
+// Bring-up diagnostic: paint the splash framebuffer at each SEC stage.
+// 0x9E000000 is the address cboot actually scans on this board (its log says
+// "splashimage addr is 0x9d000000" for the logobuffer; the DTS node is
+// 0x9e000000).  Colours: red=entry, cyan=platform, yellow=memory OK,
+// green=platform PEIM OK, blue=decompress OK, white=DXE about to load.
 STATIC
 VOID
-CheckHobList (VOID)
+SecStagePaint (
+  IN UINT32 Colour
+  )
 {
-  EFI_PEI_HOB_POINTERS  Hob;
-  UINTN                 Count = 0;
+  volatile UINT32 *Pixel = (volatile UINT32 *)(UINTN)0x9E000000;
+  UINT32 Index;
 
-  Hob.Raw = GetHobList ();
-  while (!END_OF_HOB_LIST (Hob)) {
-    if (Hob.Header->HobLength < sizeof (EFI_HOB_GENERIC_HEADER) || Count >= 16384) {
-      DEBUG ((EFI_D_ERROR, "SEC: HOB list broken at entry %u: type 0x%x length %u\n", (UINT32)Count, (UINT32)Hob.Header->HobType, (UINT32)Hob.Header->HobLength));
-      return;
-    }
-
-    Count++;
-    Hob.Raw = GET_NEXT_HOB (Hob);
+  for (Index = 0; Index < (720U * 1600U); Index++) {
+    Pixel[Index] = Colour;
   }
-
-  DEBUG ((EFI_D_WARN, "SEC: HOB list ok, %u entries\n", (UINT32)Count));
 }
 
 #ifndef MDEPKG_NDEBUG
@@ -130,8 +113,11 @@ SecMain (VOID)
 {
   EFI_STATUS Status;
 
+  SecStagePaint (0xFFFF0000);   // red: SecMain entered
+
   // Do Platform Specific Initialization
   PlatformInitialize ();
+  SecStagePaint (0xFF00FFFF);   // cyan: platform init OK
 
 #ifndef MDEPKG_NDEBUG
   // Initialize Serial Port
@@ -151,10 +137,10 @@ SecMain (VOID)
   // Initialize Memory
   Status = InitializeMemory ();
   if (EFI_ERROR (Status)) {
+    SecStagePaint (0xFF800000);  // maroon: memory init failed
     return;
   }
-
-  DEBUG ((EFI_D_WARN, "SEC: memory HOBs done\n"));
+  SecStagePaint (0xFFFFFF00);   // yellow: MMU + memory HOBs OK
 
   // Build CPU HOB
   BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
@@ -164,43 +150,26 @@ SecMain (VOID)
 
   // Initialize Platform HOBs
   Status = PlatformPeim ();
-  DEBUG ((EFI_D_WARN, "SEC: platform HOBs done (%r)\n", Status));
   if (EFI_ERROR (Status)) {
+    SecStagePaint (0xFFFF8000);  // orange: PlatformPeim failed
     return;
   }
-
-  // Pass on what the previous stage handed over in x0 (a DT address for a
-  // Linux-style boot loader), so a DXE driver can use it.
-  {
-    UINT64  EntryArg = gSecEntryArg0;
-
-    BuildGuidDataHob (&gSiliciumEntryArgHobGuid, &EntryArg, sizeof (EntryArg));
-  }
-
-  CheckHobList ();
+  SecStagePaint (0xFF00FF00);   // green: PlatformPeim OK
 
   // Run Library Cconstructors
-  DEBUG ((EFI_D_WARN, "SEC: constructor debug\n"));
-  BaseDebugLibSerialPortConstructor ();
-  DEBUG ((EFI_D_WARN, "SEC: constructor guided-section\n"));
-  ExtractGuidedSectionLibConstructor ();
-  DEBUG ((EFI_D_WARN, "SEC: constructor mmu\n"));
-  ArmMmuBaseLibConstructor ();
-  DEBUG ((EFI_D_WARN, "SEC: constructor lzma\n"));
-  LzmaDecompressLibConstructor ();
-  DEBUG ((EFI_D_WARN, "SEC: constructors done\n"));
-  CheckHobList ();
+  ProcessLibraryConstructorList ();
 
   // Decompress all FVs
   Status = DecompressFirstFv ();
-  DEBUG ((EFI_D_WARN, "SEC: FV decompressed (%r)\n", Status));
   if (EFI_ERROR (Status)) {
+    SecStagePaint (0xFF0000FF);  // blue: FV decompress failed
     DEBUG ((EFI_D_ERROR, "Failed to Decompress FV! Status = %r\n", Status));
     return;
   }
+  SecStagePaint (0xFF808080);   // grey: FV decompressed
 
   // Load DXE Core
-  DEBUG ((EFI_D_WARN, "SEC: loading DXE core\n"));
+  SecStagePaint (0xFFFFFFFF);   // white: about to load DXE core
   Status = LoadDxeCoreFromFv (NULL, 0);
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR, "Failed to Load DXE Core! Status = %r\n", Status));
@@ -210,10 +179,6 @@ SecMain (VOID)
 VOID
 SecEntry (VOID)
 {
-  // The previous stage ran with its caches on. Clean and invalidate them before anything else: the UEFI writes its HOB tables and heap with
-  // the MMU and caches off, and lines the previous stage left would hide those writes (or be written back over them) once the caches are on.
-  SecCleanInvalidateDataCacheAll ();
-
   // Disable Data Cache
   ArmDisableDataCache ();
 
@@ -223,10 +188,9 @@ SecEntry (VOID)
   // Enable Instruction Cache
   ArmEnableInstructionCache ();
 
-  // Write back and invalidate Stack & UEFI FD D-Cache. A plain invalidate would discard what the entry code just stored there
-  // (live stack frames, gSecEntryArg0) if the previous stage left the data cache on.
-  WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
-  WriteBackInvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
+  // Invalidate Stack & UEFI FD D-Cache
+  InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
+  InvalidateDataCacheRange ((VOID *)FixedPcdGet64 (PcdFdBaseAddress),     FixedPcdGet32 (PcdFdSize));
 
   // Verify Exception Vector Table
   ASSERT (((UINTN)SecVectorTable & ARM_VECTOR_TABLE_ALIGNMENT) == 0);
